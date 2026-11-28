@@ -146,28 +146,54 @@
       }
     }
 
-    // 確認済みの作品リストをランダムに何組か取りに行き、条件に合う未表示の作品を探す
-    async function findWork(type, filter) {
+    // 取ってきた候補はページ内にためておき、クリックした瞬間に開けるようにする
+    // （探してから開くと、スマホでは新しいタブが開けなかったり白い画面のまま止まったりするため）
+    const pools = { illust: [], novel: [] };
+    const remainingShards = {
+      illust: Array.from({ length: SHARDS }, (_, i) => i).sort(() => Math.random() - 0.5),
+      novel: Array.from({ length: SHARDS }, (_, i) => i).sort(() => Math.random() - 0.5),
+    };
+    const loading = { illust: null, novel: null };
+
+    // 候補セットを PARALLEL 組取ってきて pools に足す。取れた組数を返す
+    function loadMore(type) {
+      if (loading[type]) return loading[type];
+      const batch = remainingShards[type].splice(0, PARALLEL);
+      loading[type] = Promise.all(batch.map((shard) => fetchShard(type, shard)))
+        .then((results) => {
+          let ok = 0;
+          results.forEach((items, i) => {
+            if (items) {
+              pools[type].push(...items);
+              ok++;
+            } else {
+              remainingShards[type].push(batch[i]); // 失敗した組は後でもう一度
+            }
+          });
+          return ok;
+        })
+        .finally(() => { loading[type] = null; });
+      return loading[type];
+    }
+
+    function candidates(type, filter) {
       const seen = loadSeen(type);
-      const shards = Array.from({ length: SHARDS }, (_, i) => i).sort(() => Math.random() - 0.5);
-      let requested = 0;
-      let failed = 0;
-      for (let round = 0; round < MAX_ROUNDS; round++) {
-        statusEl.textContent = `探しています…（${round + 1}/${MAX_ROUNDS}）`;
-        const batch = shards.slice(round * PARALLEL, (round + 1) * PARALLEL);
-        const results = await Promise.all(batch.map((shard) => fetchShard(type, shard)));
-        requested += batch.length;
-        failed += results.filter((items) => items === null).length;
-        const hits = results
-          .flatMap((items) => items || [])
-          .filter((item) => matches(item, filter) && !seen.has(item.id));
-        if (hits.length > 0) {
-          const id = pickRandom(hits).id;
-          addSeen(type, id);
-          return { id };
-        }
+      return pools[type].filter((item) => matches(item, filter) && !seen.has(item.id));
+    }
+
+    // 残りが少なくなったら、裏で次の候補を取っておく
+    function prefetch(type, filter) {
+      if (candidates(type, filter).length < 3 && remainingShards[type].length > 0) {
+        loadMore(type);
       }
-      return { id: null, apiFailed: failed === requested };
+    }
+
+    function takeCandidate(type, filter) {
+      const list = candidates(type, filter);
+      if (list.length === 0) return null;
+      const id = pickRandom(list).id;
+      addSeen(type, id);
+      return id;
     }
 
     for (const section of document.querySelectorAll('.section')) {
@@ -178,46 +204,70 @@
       const button = section.querySelector('.go');
       section.querySelector('.max').textContent = MAX_ID[type];
 
+      const currentFilter = () => ({ age: ageSelect.value, skipAi: skipAi.checked });
+      const isFiltered = () =>
+        ageSelect.value !== 'all' || skipAi.checked || skipDeleted.checked;
+
       // 年齢制限やAI除外で絞る場合は、削除済みも必ず除かれるのでチェックを固定する
-      const syncCheckbox = () => {
-        const filtered = ageSelect.value !== 'all' || skipAi.checked;
-        skipDeleted.disabled = filtered;
-        if (filtered) skipDeleted.checked = true;
+      // 絞り込みを選んだ時点で候補を取りに行っておく
+      const onChange = () => {
+        const forced = ageSelect.value !== 'all' || skipAi.checked;
+        skipDeleted.disabled = forced;
+        if (forced) skipDeleted.checked = true;
+        if (isFiltered()) prefetch(type, currentFilter());
       };
-      ageSelect.addEventListener('change', syncCheckbox);
-      skipAi.addEventListener('change', syncCheckbox);
+      ageSelect.addEventListener('change', onChange);
+      skipAi.addEventListener('change', onChange);
+      skipDeleted.addEventListener('change', onChange);
+      onChange(); // ブラウザが前回の選択を復元した場合に備える
 
       button.addEventListener('click', async () => {
-        const filter = { age: ageSelect.value, skipAi: skipAi.checked };
-
         // 何も絞らない場合は、今までどおり完全ランダム
-        if (filter.age === 'all' && !filter.skipAi && !skipDeleted.checked) {
+        if (!isFiltered()) {
           const url = workUrl(type, Math.floor(Math.random() * MAX_ID[type]) + 1);
           showLink(url);
           window.open(url, '_blank', 'noopener,noreferrer');
           return;
         }
 
-        // 確認に時間がかかるとポップアップがブロックされるので、先に空のタブを開いておく
-        const tab = window.open('', '_blank');
-        if (tab) {
-          tab.opener = null;
-          tab.document.title = '探しています…';
-          tab.document.body.textContent = '条件に合う作品を探しています…';
+        const filter = currentFilter();
+
+        // 候補が手元にあれば、その場ですぐ開く
+        const ready = takeCandidate(type, filter);
+        if (ready) {
+          const url = workUrl(type, ready);
+          showLink(url);
+          window.open(url, '_blank', 'noopener,noreferrer');
+          prefetch(type, filter);
+          return;
         }
+
+        // 手元に無ければ探してから開く。開けなかった場合はリンクから開いてもらう
         button.disabled = true;
         try {
-          const result = await findWork(type, filter);
-          if (!result.id) {
-            if (tab) tab.close();
-            statusEl.textContent = result.apiFailed
-              ? '作品情報を取得できませんでした。少し時間をおいてもう一度押してください。'
-              : '条件に合う作品が見つかりませんでした。もう一度押してください。';
-            return;
+          let failedAll = true;
+          for (let round = 1; round <= MAX_ROUNDS && remainingShards[type].length > 0; round++) {
+            statusEl.textContent = `探しています…（${round}/${MAX_ROUNDS}）`;
+            if (await loadMore(type) > 0) failedAll = false;
+            const id = takeCandidate(type, filter);
+            if (id) {
+              const url = workUrl(type, id);
+              showLink(url);
+              // noopener を付けると開けても null が返るので、開いてから opener を切る
+              const opened = window.open(url, '_blank');
+              if (opened) {
+                try { opened.opener = null; } catch {}
+              } else {
+                statusEl.innerHTML = `見つかりました。タップして開いてください: ` +
+                  `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+              }
+              prefetch(type, filter);
+              return;
+            }
           }
-          const url = workUrl(type, result.id);
-          showLink(url);
-          if (tab) tab.location.href = url;
+          statusEl.textContent = failedAll
+            ? '作品情報を取得できませんでした。少し時間をおいてもう一度押してください。'
+            : '条件に合う作品が見つかりませんでした。もう一度押してください。';
         } finally {
           button.disabled = false;
         }
