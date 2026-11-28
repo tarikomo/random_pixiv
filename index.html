@@ -94,9 +94,25 @@
       novel: 27437698,
     };
     const API_URL = 'https://random-pixiv-api.vercel.app/api/batch';
-    const SHARDS = 5;
+    const SHARDS = 100;          // APIの候補セット数（api-server/api/batch.js と合わせる）
+    const PARALLEL = 3;          // 一度に取りに行くセット数
+    const MAX_ROUNDS = 5;        // 1クリックで最大 PARALLEL × MAX_ROUNDS セットまで見る
+    const SEEN_LIMIT = 3000;     // 覚えておく「出た作品」の最大数
 
     const statusEl = document.getElementById('status');
+
+    // 一度出た作品はブラウザに覚えておき、次から出さない
+    function loadSeen(type) {
+      try {
+        return new Set(JSON.parse(localStorage.getItem(`seen-${type}`) || '[]'));
+      } catch {
+        return new Set();
+      }
+    }
+    function addSeen(type, id) {
+      const list = [...loadSeen(type), id].slice(-SEEN_LIMIT);
+      localStorage.setItem(`seen-${type}`, JSON.stringify(list));
+    }
 
     function workUrl(type, id) {
       return type === 'novel'
@@ -120,23 +136,38 @@
       return true;
     }
 
-    // 確認済みの作品リストを、ばらばらの順番で取りに行き、条件に合う作品を探す
+    async function fetchShard(type, shard) {
+      try {
+        const res = await fetch(`${API_URL}?type=${type}&max=${MAX_ID[type]}&shard=${shard}`);
+        if (!res.ok) return null;
+        return (await res.json()).items;
+      } catch {
+        return null;
+      }
+    }
+
+    // 確認済みの作品リストをランダムに何組か取りに行き、条件に合う未表示の作品を探す
     async function findWork(type, filter) {
+      const seen = loadSeen(type);
       const shards = Array.from({ length: SHARDS }, (_, i) => i).sort(() => Math.random() - 0.5);
-      let apiFailed = 0;
-      for (const [n, shard] of shards.entries()) {
-        statusEl.textContent = `探しています…（${n + 1}/${SHARDS}）`;
-        try {
-          const res = await fetch(`${API_URL}?type=${type}&max=${MAX_ID[type]}&shard=${shard}`);
-          if (!res.ok) { apiFailed++; continue; }
-          const data = await res.json();
-          const hits = data.items.filter((item) => matches(item, filter));
-          if (hits.length > 0) return { id: pickRandom(hits).id };
-        } catch {
-          apiFailed++;
+      let requested = 0;
+      let failed = 0;
+      for (let round = 0; round < MAX_ROUNDS; round++) {
+        statusEl.textContent = `探しています…（${round + 1}/${MAX_ROUNDS}）`;
+        const batch = shards.slice(round * PARALLEL, (round + 1) * PARALLEL);
+        const results = await Promise.all(batch.map((shard) => fetchShard(type, shard)));
+        requested += batch.length;
+        failed += results.filter((items) => items === null).length;
+        const hits = results
+          .flatMap((items) => items || [])
+          .filter((item) => matches(item, filter) && !seen.has(item.id));
+        if (hits.length > 0) {
+          const id = pickRandom(hits).id;
+          addSeen(type, id);
+          return { id };
         }
       }
-      return { id: null, apiFailed: apiFailed === SHARDS };
+      return { id: null, apiFailed: failed === requested };
     }
 
     for (const section of document.querySelectorAll('.section')) {

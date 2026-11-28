@@ -12,9 +12,10 @@ const ALLOWED_ORIGINS = [
 ];
 const IDS_PER_BATCH = 60;
 const CONCURRENCY = 10;
-const SHARDS = 5;
+// 100組 × 60件を6時間キャッシュ。Pixivへの問い合わせは最大でも1秒に1件未満
+const SHARDS = 100;
 const MAX_ALLOWED_ID = 500_000_000;
-const CACHE_SECONDS = 600;
+const CACHE_SECONDS = 6 * 60 * 60;
 const ERROR_CACHE_SECONDS = 60;
 
 const PIXIV_HEADERS = {
