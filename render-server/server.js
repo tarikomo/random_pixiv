@@ -1,9 +1,11 @@
 import http from 'node:http';
 
 const PORT = Number(process.env.PORT) || 3000;
-const IDS_PER_BATCH = 60;
-const CONCURRENCY = 10;
+const IDS_PER_BATCH = 100;
+const CONCURRENCY = 20;
+const SHARDS = 100;
 const MAX_ALLOWED_ID = 500_000_000;
+const CACHE_MS = 6 * 60 * 60 * 1000;
 const CACHE_SECONDS = 6 * 60 * 60;
 const ERROR_CACHE_SECONDS = 60;
 
@@ -12,6 +14,11 @@ const PIXIV_HEADERS = {
   'Referer': 'https://www.pixiv.net/',
   'Accept': 'application/json',
 };
+
+// プロセス内メモリキャッシュ（key -> { expiresAt, payload }）
+// 同時リクエストが同じシャードに来た場合は同じPromiseを共有する
+const memoryCache = new Map();
+const inFlight = new Map();
 
 async function checkWork(type, id) {
   try {
@@ -51,7 +58,7 @@ async function handleProbe() {
   return out;
 }
 
-async function handleBatch(type, max) {
+async function fetchBatchFromPixiv(type, max) {
   const ids = Array.from({ length: IDS_PER_BATCH }, () => Math.floor(Math.random() * max) + 1);
   const results = [];
   for (let i = 0; i < ids.length; i += CONCURRENCY) {
@@ -64,16 +71,39 @@ async function handleBatch(type, max) {
   return { failing, payload: { type, checked: IDS_PER_BATCH, errors, items } };
 }
 
-function sendJson(res, status, data, cacheSeconds = 0) {
+async function getBatchCached(type, max, shard) {
+  const key = `${type}:${max}:${shard}`;
+  const now = Date.now();
+  const cached = memoryCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return { failing: false, payload: cached.payload, hit: true };
+  }
+
+  if (inFlight.has(key)) {
+    return inFlight.get(key);
+  }
+
+  const promise = (async () => {
+    const res = await fetchBatchFromPixiv(type, max);
+    if (!res.failing) {
+      memoryCache.set(key, { expiresAt: Date.now() + CACHE_MS, payload: res.payload });
+    }
+    return { ...res, hit: false };
+  })().finally(() => {
+    inFlight.delete(key);
+  });
+
+  inFlight.set(key, promise);
+  return promise;
+}
+
+function sendJson(res, status, data, cacheSeconds = 0, extraHeaders = {}) {
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
+    'Cache-Control': cacheSeconds > 0 ? `public, max-age=${cacheSeconds}` : 'no-store',
+    ...extraHeaders,
   };
-  if (cacheSeconds > 0) {
-    headers['Cache-Control'] = `public, max-age=${cacheSeconds}`;
-  } else {
-    headers['Cache-Control'] = 'no-store';
-  }
   res.writeHead(status, headers);
   res.end(JSON.stringify(data));
 }
@@ -90,7 +120,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/healthz') {
-    return sendJson(res, 200, { ok: true });
+    return sendJson(res, 200, { ok: true, cachedShards: memoryCache.size });
   }
 
   if (url.pathname === '/probe' || url.pathname === '/') {
@@ -100,11 +130,18 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/batch') {
     const type = url.searchParams.get('type') === 'novel' ? 'novel' : 'illust';
     const max = Number.parseInt(url.searchParams.get('max'), 10);
-    if (!(max >= 1 && max <= MAX_ALLOWED_ID)) {
+    const shard = Number.parseInt(url.searchParams.get('shard') ?? '0', 10);
+    if (!(max >= 1 && max <= MAX_ALLOWED_ID) || !(shard >= 0 && shard < SHARDS)) {
       return sendJson(res, 400, { error: 'invalid parameters' });
     }
-    const { failing, payload } = await handleBatch(type, max);
-    return sendJson(res, failing ? 503 : 200, payload, failing ? ERROR_CACHE_SECONDS : CACHE_SECONDS);
+    const { failing, payload, hit } = await getBatchCached(type, max, shard);
+    return sendJson(
+      res,
+      failing ? 503 : 200,
+      payload,
+      failing ? ERROR_CACHE_SECONDS : CACHE_SECONDS,
+      { 'X-Memory-Cache': hit ? 'HIT' : 'MISS' }
+    );
   }
 
   return sendJson(res, 404, { error: 'not found' });

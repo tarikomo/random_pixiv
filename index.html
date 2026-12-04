@@ -93,10 +93,10 @@
       illust: 152556704,
       novel: 27437698,
     };
-    const API_URL = 'https://random-pixiv-api.vercel.app/api/batch';
-    const SHARDS = 100;          // APIの候補セット数（api-server/api/batch.js と合わせる）
-    const PARALLEL = 3;          // 一度に取りに行くセット数
-    const MAX_ROUNDS = 5;        // 1クリックで最大 PARALLEL × MAX_ROUNDS セットまで見る
+    const API_URL = 'https://pixiv-proxy.tarikomo289.workers.dev/batch';
+    const SHARDS = 100;          // APIの候補セット数（render-server/server.js と合わせる）
+    const PARALLEL = 1;          // 1回あたり1セット（100件確認済み）だけ取得してリクエスト数を抑える
+    const MAX_ROUNDS = 8;        // 1クリックで最大 PARALLEL × MAX_ROUNDS セットまで見る
     const SEEN_LIMIT = 3000;     // 覚えておく「出た作品」の最大数
 
     const statusEl = document.getElementById('status');
